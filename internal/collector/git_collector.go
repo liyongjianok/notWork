@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -51,7 +52,7 @@ func (g *GitCollector) CollectCommits(opts *CollectOptions) ([]CommitRecord, err
 	}
 
 	// 构建 git log 命令
-	args := []string{"-C", g.repoPath, "log", "--no-merges"}
+	args := []string{"-C", g.repoPath, "log"}
 
 	// 使用更高效的输出格式
 	args = append(args, "--format=%H%x00%an%x00%ae%x00%ai%x00%s")
@@ -59,6 +60,15 @@ func (g *GitCollector) CollectCommits(opts *CollectOptions) ([]CommitRecord, err
 	// 如果不需要变更统计，跳过统计计算
 	if !opts.IncludeMerges {
 		args = append(args, "--no-merges")
+	}
+
+	var ignoreRe *regexp.Regexp
+	if opts.IgnoreMsg != "" {
+		var compileErr error
+		ignoreRe, compileErr = regexp.Compile(opts.IgnoreMsg)
+		if compileErr != nil {
+			return nil, fmt.Errorf("invalid ignore-msg regex: %w", compileErr)
+		}
 	}
 
 	// 时间范围过滤
@@ -88,6 +98,7 @@ func (g *GitCollector) CollectCommits(opts *CollectOptions) ([]CommitRecord, err
 
 	var commits []CommitRecord
 	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -109,7 +120,7 @@ func (g *GitCollector) CollectCommits(opts *CollectOptions) ([]CommitRecord, err
 		}
 
 		// 提交信息过滤
-		if opts.IgnoreMsg != "" && strings.Contains(parts[4], opts.IgnoreMsg) {
+		if ignoreRe != nil && ignoreRe.MatchString(parts[4]) {
 			continue
 		}
 
@@ -120,12 +131,12 @@ func (g *GitCollector) CollectCommits(opts *CollectOptions) ([]CommitRecord, err
 		}
 
 		commit := CommitRecord{
-			Hash:    parts[0],
-			Author:  parts[1],
-			Email:   parts[2],
-			Time:    t,
+			Hash:     parts[0],
+			Author:   parts[1],
+			Email:    parts[2],
+			Time:     t,
 			Timezone: parts[3][len(parts[3])-5:],
-			Subject: parts[4],
+			Subject:  parts[4],
 		}
 
 		commits = append(commits, commit)
@@ -173,7 +184,11 @@ func (g *GitCollector) CollectCommitsWithStats(opts *CollectOptions) ([]CommitRe
 func (g *GitCollector) getCommitStats(commits []CommitRecord, opts *CollectOptions) (map[string][2]int, error) {
 	stats := make(map[string][2]int)
 
-	args := []string{"-C", g.repoPath, "log", "--no-merges", "--numstat", "--format=COMMIT:%H"}
+	args := []string{"-C", g.repoPath, "log"}
+	if !opts.IncludeMerges {
+		args = append(args, "--no-merges")
+	}
+	args = append(args, "--numstat", "--format=COMMIT:%H")
 
 	if !opts.Since.IsZero() {
 		args = append(args, "--since", opts.Since.Format("2006-01-02"))
@@ -182,7 +197,11 @@ func (g *GitCollector) getCommitStats(commits []CommitRecord, opts *CollectOptio
 		args = append(args, "--until", opts.Until.Format("2006-01-02"))
 	}
 
-	args = append(args, "HEAD")
+	if opts.Branch != "" {
+		args = append(args, opts.Branch)
+	} else {
+		args = append(args, "HEAD")
+	}
 
 	cmd := exec.Command("git", args...)
 	stdout, err := cmd.StdoutPipe()
@@ -195,6 +214,7 @@ func (g *GitCollector) getCommitStats(commits []CommitRecord, opts *CollectOptio
 	}
 
 	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var currentHash string
 
 	for scanner.Scan() {
@@ -221,7 +241,12 @@ func (g *GitCollector) getCommitStats(commits []CommitRecord, opts *CollectOptio
 		}
 	}
 
-	cmd.Wait()
+	if err := scanner.Err(); err != nil {
+		return stats, err
+	}
+	if err := cmd.Wait(); err != nil {
+		return stats, err
+	}
 	return stats, nil
 }
 
@@ -274,21 +299,14 @@ func matchPattern(pattern, str string) bool {
 		return false
 	}
 
-	if pattern[0] != '*' && pattern[len(pattern)-1] != '*' {
+	if !strings.Contains(pattern, "*") {
 		return pattern == str
 	}
 
-	if pattern[len(pattern)-1] == '*' {
-		prefix := pattern[:len(pattern)-1]
-		return len(str) >= len(prefix) && str[:len(prefix)] == prefix
-	}
-
-	if pattern[0] == '*' {
-		suffix := pattern[1:]
-		return len(str) >= len(suffix) && str[len(str)-len(suffix):] == suffix
-	}
-
-	return false
+	quoted := regexp.QuoteMeta(pattern)
+	quoted = strings.ReplaceAll(quoted, `\*`, ".*")
+	re, err := regexp.Compile("^" + quoted + "$")
+	return err == nil && re.MatchString(str)
 }
 
 // GetFirstCommitDate 获取首次提交日期

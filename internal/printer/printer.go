@@ -9,8 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"gitpulse/types"
 	"github.com/fatih/color"
+	"github.com/mattn/go-runewidth"
+	"gitpulse/types"
 )
 
 // formatTime 格式化时间 (将 9.5 转为 09:30)
@@ -18,6 +19,38 @@ func formatTime(hourFloat float64) string {
 	hour := int(hourFloat)
 	minute := int((hourFloat - float64(hour)) * 60)
 	return fmt.Sprintf("%02d:%02d", hour, minute)
+}
+
+const (
+	tableLabelWidth = 18
+	tableValueWidth = 64
+)
+
+func padDisplayRight(s string, width int) string {
+	w := runewidth.StringWidth(s)
+	if w > width {
+		s = runewidth.Truncate(s, width, "...")
+		w = runewidth.StringWidth(s)
+	}
+	if w < width {
+		return s + strings.Repeat(" ", width-w)
+	}
+	return s
+}
+
+func printKVTable(rows [][2]string) {
+	top := "┌" + strings.Repeat("─", tableLabelWidth+2) + "┬" + strings.Repeat("─", tableValueWidth+2) + "┐"
+	sep := "├" + strings.Repeat("─", tableLabelWidth+2) + "┼" + strings.Repeat("─", tableValueWidth+2) + "┤"
+	bottom := "└" + strings.Repeat("─", tableLabelWidth+2) + "┴" + strings.Repeat("─", tableValueWidth+2) + "┘"
+
+	fmt.Println(top)
+	for i, row := range rows {
+		fmt.Printf("│ %s │ %s │\n", padDisplayRight(row[0], tableLabelWidth), padDisplayRight(row[1], tableValueWidth))
+		if i < len(rows)-1 {
+			fmt.Println(sep)
+		}
+	}
+	fmt.Println(bottom)
 }
 
 // getLevelColor 根据指数获取颜色
@@ -102,21 +135,16 @@ func printCoreResult(result types.AnalysisResult) {
 	ratio := result.WorkIntensity.OverTimeRadio
 	total := result.CommitData.TotalCommits
 
-	fmt.Println(color.CyanString(strings.Repeat("─", 78)))
+	fmt.Println(color.CyanString(strings.Repeat("─", tableLabelWidth+tableValueWidth+7)))
 	fmt.Println()
 
-	// 指数框
-	fmt.Printf("╔══════════════════╤═════════════════════════════════════════════════════════╗\n")
-	fmt.Printf("║ %-16s │ %-57s ║\n", "996 指数", fmt.Sprintf("%.1f", float64(index)/10*10))
-	fmt.Printf("╟──────────────────┼─────────────────────────────────────────────────────────╢\n")
-	fmt.Printf("║ %-16s │ %-57s ║\n", "整体评价", indexStr)
-	fmt.Printf("╟──────────────────┼─────────────────────────────────────────────────────────╢\n")
-	fmt.Printf("║ %-16s │ %-57s ║\n", "分析时段", fmt.Sprintf("%s 至 %s", result.CommitData.Since, result.CommitData.Until))
-	fmt.Printf("╟──────────────────┼─────────────────────────────────────────────────────────╢\n")
-	fmt.Printf("║ %-16s │ %-57s ║\n", "加班比例", fmt.Sprintf("%.1f%%", float64(ratio)))
-	fmt.Printf("╟──────────────────┼─────────────────────────────────────────────────────────╢\n")
-	fmt.Printf("║ %-16s │ %-57s ║\n", "总提交数", fmt.Sprintf("%d", total))
-	fmt.Printf("╚══════════════════╧═════════════════════════════════════════════════════════╝\n")
+	printKVTable([][2]string{
+		{"996 指数", fmt.Sprintf("%.1f", float64(index))},
+		{"整体评价", indexStr},
+		{"分析时段", fmt.Sprintf("%s 至 %s", result.CommitData.Since, result.CommitData.Until)},
+		{"加班比例", fmt.Sprintf("%.1f%%", float64(ratio))},
+		{"总提交数", fmt.Sprintf("%d", total)},
+	})
 	fmt.Println()
 	fmt.Println("  * 996 指数：为 0 则不加班，值越大代表加班越严重，996 工作制对应的值为 100。")
 }
@@ -175,21 +203,19 @@ func printWorkTimeDetect(result types.AnalysisResult) {
 	fmt.Println(color.CyanString("⌛ 工作时间推测: （自动推断）"))
 	fmt.Println()
 
-	fmt.Println("╔══════════════════╤═════════════════════════════════════════════════════════╗")
-	fmt.Printf("║ %-16s │ %-57s ║\n", "上班时间", fmt.Sprintf("%s（推测上班区间：%s-%s）",
-		formatTime(detect.StartHour),
-		formatTime(detect.StartHour),
-		formatTime(detect.StartHour+0.5)))
-	fmt.Println("╟──────────────────┼─────────────────────────────────────────────────────────╢")
-	fmt.Printf("║ %-16s │ %-57s ║\n", "下班时间", fmt.Sprintf("%s（推测下班区间：%s-%s）",
-		formatTime(detect.EndHour),
-		formatTime(detect.EndHour),
-		formatTime(detect.EndHour+1)))
-	fmt.Println("╟──────────────────┼─────────────────────────────────────────────────────────╢")
-	fmt.Printf("║ %-16s │ %-57s ║\n", "置信度", fmt.Sprintf("%.0f%%（样本天数：%d）",
-		map[string]float64{"high": 90, "medium": 74, "low": 50}[detect.Confidence]*100/90,
-		result.CommitData.TotalCommits/30))
-	fmt.Println("╚══════════════════╧═════════════════════════════════════════════════════════╝")
+	printKVTable([][2]string{
+		{"上班时间", fmt.Sprintf("%s（推测上班区间：%s-%s）",
+			formatTime(detect.StartHour),
+			formatTime(detect.StartHour),
+			formatTime(detect.StartHour+0.5))},
+		{"下班时间", fmt.Sprintf("%s（推测下班区间：%s-%s）",
+			formatTime(detect.EndHour),
+			formatTime(detect.EndHour),
+			formatTime(detect.EndHour+1))},
+		{"置信度", fmt.Sprintf("%.0f%%（样本天数：%d）",
+			map[string]float64{"high": 90, "medium": 74, "low": 50}[detect.Confidence]*100/90,
+			result.CommitData.TotalCommits/30)},
+	})
 	fmt.Println()
 	fmt.Printf("⚠️  加班判定说明：推测的平均工作时长约为 %.1f 小时，指数计算仅将前 9 小时视为正常工时，超出时段已按加班统计。\n", workHours)
 }
@@ -293,6 +319,9 @@ func printWeekdayOvertime(result types.AnalysisResult) {
 			}
 			fmt.Printf("%s: %-20s %3d次%s\n", name, bar, count, mark)
 		}
+	}
+	if maxCount == 0 {
+		fmt.Println("暂无工作日加班记录")
 	}
 }
 
@@ -449,7 +478,7 @@ func printFooter() {
 	fmt.Println("     gitpulse -v                        显示热力图")
 	fmt.Println("     gitpulse --init                    初始化配置文件")
 	fmt.Println()
-	fmt.Println("  📦 项目地址：https://github.com/hello-Banana/gitPulse")
+	fmt.Println("  📦 项目地址：https://github.com/liyongjianok/notWork.git")
 }
 
 // PrintHeatmap 打印热力图

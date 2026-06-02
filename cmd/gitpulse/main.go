@@ -3,17 +3,20 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/fatih/color"
+	"github.com/spf13/cobra"
 	"gitpulse/internal/collector"
 	"gitpulse/internal/config"
 	"gitpulse/internal/engine"
 	"gitpulse/internal/printer"
 	"gitpulse/types"
-	"github.com/fatih/color"
-	"github.com/spf13/cobra"
 )
 
 var (
@@ -175,11 +178,16 @@ func runAnalysis(cmd *cobra.Command, args []string) error {
 
 	// 命令行参数覆盖配置
 	if hours != "" {
-		parts := strings.Split(hours, "-")
-		if len(parts) == 2 {
-			cfg.WorkSettings.StandardHours.Start = parts[0]
-			cfg.WorkSettings.StandardHours.End = parts[1]
+		start, end, err := parseHoursRange(hours)
+		if err != nil {
+			return err
 		}
+		cfg.WorkSettings.StandardHours.Start = start
+		cfg.WorkSettings.StandardHours.End = end
+	}
+	if cnHoliday {
+		cfg.Holidays.Country = "CN"
+		cfg.Holidays.OfflineMode = false
 	}
 	if self {
 		// 获取当前用户邮箱
@@ -222,6 +230,10 @@ func runAnalysis(cmd *cobra.Command, args []string) error {
 		// 按作者聚合
 		authorCommits := make(map[string]int)
 		authorHours := make(map[string][]int) // 记录每个作者的提交时间（小时）
+		if err := applyTimezone(allCommits, timezone); err != nil {
+			return err
+		}
+
 		for _, c := range allCommits {
 			key := fmt.Sprintf("%s <%s>", c.Author, c.Email)
 			authorCommits[key]++
@@ -302,6 +314,10 @@ func runAnalysis(cmd *cobra.Command, args []string) error {
 	fmt.Printf("采集到 %d 条提交记录\n", len(commits))
 
 	// 转换为分析用的 CommitRecord
+	if err := applyTimezone(commits, timezone); err != nil {
+		return err
+	}
+
 	records := convertCommits(commits, cfg)
 
 	// 分析数据
@@ -334,12 +350,12 @@ func convertCommits(commits []collector.CommitRecord, cfg *config.Config) []engi
 		isWeekend := schedule.IsRestDay(c.Time)
 
 		records = append(records, engine.CommitRecord{
-			Time:      c.Time,
-			IsOvertime: isOvertime,
+			Time:        c.Time,
+			IsOvertime:  isOvertime,
 			IsLateNight: isLateNight,
-			IsWeekend:  isWeekend,
-			Additions:  c.Additions,
-			Deletions:  c.Deletions,
+			IsWeekend:   isWeekend,
+			Additions:   c.Additions,
+			Deletions:   c.Deletions,
 		})
 	}
 
@@ -352,8 +368,7 @@ func analyzeData(records []engine.CommitRecord, cfg *config.Config, repoPath str
 
 	// 构建提交数据
 	commitData := buildCommitData(records)
-	commitData.Since = records[0].Time.Format("2006-01-02")
-	commitData.Until = records[len(records)-1].Time.Format("2006-01-02")
+	commitData.Since, commitData.Until = commitDateRange(records)
 
 	// 工作时间分析
 	workTimeData := buildWorkTimeData(records, schedule)
@@ -472,7 +487,7 @@ func buildCommitData(records []engine.CommitRecord) types.GitCommitData {
 	var dailyFirstList []types.DailyFirstCommit
 	for date, minutes := range dailyFirst {
 		dailyFirstList = append(dailyFirstList, types.DailyFirstCommit{
-			Date:              date,
+			Date:                date,
 			MinutesFromMidnight: minutes,
 		})
 	}
@@ -480,7 +495,7 @@ func buildCommitData(records []engine.CommitRecord) types.GitCommitData {
 	var dailyLatestList []types.DailyLatestCommit
 	for date, minutes := range dailyLatest {
 		dailyLatestList = append(dailyLatestList, types.DailyLatestCommit{
-			Date:              date,
+			Date:                date,
 			MinutesFromMidnight: minutes,
 		})
 	}
@@ -505,14 +520,14 @@ func buildCommitData(records []engine.CommitRecord) types.GitCommitData {
 	}
 
 	return types.GitCommitData{
-		TotalCommits:      len(records),
-		HourData:          hourData,
-		HourDataHalf:      hourDataHalf,
-		DayHourCommits:    dhcList,
-		WeekdayStats:      weekdayStats,
-		DailyFirstCommits: dailyFirstList,
+		TotalCommits:       len(records),
+		HourData:           hourData,
+		HourDataHalf:       hourDataHalf,
+		DayHourCommits:     dhcList,
+		WeekdayStats:       weekdayStats,
+		DailyFirstCommits:  dailyFirstList,
 		DailyLatestCommits: dailyLatestList,
-		DailyCommitHours:  dailyCommitHours,
+		DailyCommitHours:   dailyCommitHours,
 	}
 }
 
@@ -578,13 +593,7 @@ func detectWorkTime(records []engine.CommitRecord) types.WorkTimeDetectionResult
 
 	if len(firstCommits) >= 2 {
 		// 排序取 10-20% 分位
-		for i := 0; i < len(firstCommits)-1; i++ {
-			for j := i + 1; j < len(firstCommits); j++ {
-				if firstCommits[i] > firstCommits[j] {
-					firstCommits[i], firstCommits[j] = firstCommits[j], firstCommits[i]
-				}
-			}
-		}
+		sort.Ints(firstCommits)
 
 		idx := len(firstCommits) * 15 / 100
 		if idx >= len(firstCommits) {
@@ -706,13 +715,15 @@ func analyzeWeekendOvertime(records []engine.CommitRecord, schedule *engine.Sche
 		}
 	}
 
-	var saturdayDays, sundayDays, realOvertimeDays int
+	var saturdayDays, sundayDays, casualFixDays, realOvertimeDays int
 	for dateStr, hours := range dayHours {
 		date, _ := time.Parse("2006-01-02", dateStr)
 		weekday := date.Weekday()
 
 		if len(hours) >= 3 {
 			realOvertimeDays++
+		} else {
+			casualFixDays++
 		}
 
 		if weekday == time.Saturday {
@@ -725,6 +736,7 @@ func analyzeWeekendOvertime(records []engine.CommitRecord, schedule *engine.Sche
 	return types.WeekendOvertimeDistribution{
 		SaturdayDays:     saturdayDays,
 		SundayDays:       sundayDays,
+		CasualFixDays:    casualFixDays,
 		RealOvertimeDays: realOvertimeDays,
 	}
 }
@@ -748,7 +760,7 @@ func analyzeLateNight(records []engine.CommitRecord, workTime types.WorkTimeDete
 	var evening, lateNight, midnight, dawn, midnightDays int
 	midnightDaySet := make(map[string]bool)
 
-	for _, minutes := range dayLatest {
+	for date, minutes := range dayLatest {
 		hour := minutes / 60
 
 		if hour >= endHour && hour < 21 {
@@ -757,9 +769,7 @@ func analyzeLateNight(records []engine.CommitRecord, workTime types.WorkTimeDete
 			lateNight++
 		} else if hour >= 23 || hour < 6 {
 			midnight++
-			if hour >= 23 || hour < 6 {
-				midnightDaySet[fmt.Sprintf("%d", minutes)] = true
-			}
+			midnightDaySet[date] = true
 		}
 	}
 
@@ -788,12 +798,9 @@ func exportResult(result types.AnalysisResult, format, output string) error {
 
 // 辅助函数
 func isGitRepo(path string) bool {
-	gitDir := filepath.Join(path, ".git")
-	info, err := os.Stat(gitDir)
-	if err != nil {
-		return false
-	}
-	return info.IsDir()
+	cmd := exec.Command("git", "-C", path, "rev-parse", "--is-inside-work-tree")
+	output, err := cmd.Output()
+	return err == nil && strings.TrimSpace(string(output)) == "true"
 }
 
 func getCurrentUserEmail(repoPath string) (string, error) {
@@ -802,6 +809,126 @@ func getCurrentUserEmail(repoPath string) (string, error) {
 		return "", err
 	}
 	return collector.GetCurrentEmail()
+}
+
+func applyTimezone(commits []collector.CommitRecord, timezone string) error {
+	if timezone == "" {
+		return nil
+	}
+
+	loc, err := parseTimezone(timezone)
+	if err != nil {
+		return err
+	}
+
+	for i := range commits {
+		commits[i].Time = commits[i].Time.In(loc)
+		commits[i].Timezone = timezone
+	}
+
+	return nil
+}
+
+func parseTimezone(value string) (*time.Location, error) {
+	if value == "" {
+		return time.Local, nil
+	}
+	if strings.EqualFold(value, "UTC") || value == "Z" {
+		return time.UTC, nil
+	}
+	if len(value) != 5 || (value[0] != '+' && value[0] != '-') {
+		return nil, fmt.Errorf("invalid timezone %q, expected +0800 or -0500", value)
+	}
+
+	hours, err := strconv.Atoi(value[1:3])
+	if err != nil {
+		return nil, fmt.Errorf("invalid timezone %q: %w", value, err)
+	}
+	minutes, err := strconv.Atoi(value[3:5])
+	if err != nil {
+		return nil, fmt.Errorf("invalid timezone %q: %w", value, err)
+	}
+	if hours > 23 || minutes > 59 {
+		return nil, fmt.Errorf("invalid timezone %q", value)
+	}
+
+	offset := hours*3600 + minutes*60
+	if value[0] == '-' {
+		offset = -offset
+	}
+
+	return time.FixedZone(value, offset), nil
+}
+
+func parseHoursRange(value string) (string, string, error) {
+	parts := strings.Split(value, "-")
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("invalid hours %q, expected 9-18 or 09:30-18:30", value)
+	}
+
+	start, err := normalizeClock(parts[0])
+	if err != nil {
+		return "", "", fmt.Errorf("invalid hours start %q: %w", parts[0], err)
+	}
+	end, err := normalizeClock(parts[1])
+	if err != nil {
+		return "", "", fmt.Errorf("invalid hours end %q: %w", parts[1], err)
+	}
+	if start >= end {
+		return "", "", fmt.Errorf("invalid hours %q, start must be before end", value)
+	}
+
+	return start, end, nil
+}
+
+func normalizeClock(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", fmt.Errorf("empty time")
+	}
+	if strings.Contains(value, ":") {
+		t, err := time.Parse("15:04", value)
+		if err != nil {
+			return "", err
+		}
+		return t.Format("15:04"), nil
+	}
+
+	hourFloat, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return "", err
+	}
+	if hourFloat < 0 || hourFloat >= 24 {
+		return "", fmt.Errorf("hour out of range")
+	}
+
+	totalMinutes := int(hourFloat*60 + 0.5)
+	hour := totalMinutes / 60
+	minute := totalMinutes % 60
+	if hour > 23 || minute > 59 {
+		return "", fmt.Errorf("time out of range")
+	}
+
+	return fmt.Sprintf("%02d:%02d", hour, minute), nil
+}
+
+func commitDateRange(records []engine.CommitRecord) (string, string) {
+	if len(records) == 0 {
+		return "", ""
+	}
+
+	minTime := records[0].Time
+	maxTime := records[0].Time
+	for _, r := range records[1:] {
+		if r.Time.Before(minTime) {
+			minTime = r.Time
+		}
+		if r.Time.After(maxTime) {
+			maxTime = r.Time
+		}
+	}
+
+	return minTime.Format("2006-01-02"), maxTime.Format("2006-01-02")
 }
 
 func parseTimeRange(year, since, until string, allTime bool) (time.Time, time.Time) {
@@ -818,8 +945,15 @@ func parseTimeRange(year, since, until string, allTime bool) (time.Time, time.Ti
 		} else if strings.Contains(year, "-") {
 			parts := strings.Split(year, "-")
 			if len(parts) == 2 {
-				timeSince, _ = time.Parse("2006-01-02", parts[0]+"-01-01")
-				timeUntil, _ = time.Parse("2006-01-02", parts[1]+"-12-31")
+				startYear, startErr := strconv.Atoi(parts[0])
+				endYear, endErr := strconv.Atoi(parts[1])
+				if startErr == nil && endErr == nil {
+					if startYear > endYear {
+						startYear, endYear = endYear, startYear
+					}
+					timeSince, _ = time.Parse("2006-01-02", fmt.Sprintf("%04d-01-01", startYear))
+					timeUntil, _ = time.Parse("2006-01-02", fmt.Sprintf("%04d-12-31", endYear))
+				}
 			}
 		}
 		return timeSince, timeUntil
@@ -836,6 +970,16 @@ func parseTimeRange(year, since, until string, allTime bool) (time.Time, time.Ti
 		// 默认最近一年
 		timeUntil = time.Now()
 		timeSince = time.Now().AddDate(-1, 0, 0)
+	}
+
+	if timeUntil.IsZero() {
+		timeUntil = time.Now()
+	}
+	if timeSince.IsZero() {
+		timeSince = timeUntil.AddDate(-1, 0, 0)
+	}
+	if timeSince.After(timeUntil) {
+		timeSince, timeUntil = timeUntil, timeSince
 	}
 
 	return timeSince, timeUntil
@@ -886,11 +1030,12 @@ func printTeamAnalysis(authors []string, authorCommits map[string]int, authorHou
 
 	// 排序
 	type authorStat struct {
-		name   string
-		count  int
-		hours  []int
-		label  string
-		score  int // 卷王指数
+		name          string
+		count         int
+		hours         []int
+		label         string
+		score         int // 卷王指数
+		overtimeRatio int
 	}
 	var stats []authorStat
 	for name, count := range authorCommits {
@@ -930,7 +1075,8 @@ func printTeamAnalysis(authors []string, authorCommits map[string]int, authorHou
 		if len(stats[i].hours) > 0 {
 			overtimeRatio = overtimeCount * 100 / len(stats[i].hours)
 		}
-		stats[i].score = stats[i].count * 50 / maxCount + overtimeRatio / 2
+		stats[i].overtimeRatio = overtimeRatio
+		stats[i].score = stats[i].count*50/maxCount + overtimeRatio/2
 	}
 
 	// 打印表格
@@ -938,17 +1084,6 @@ func printTeamAnalysis(authors []string, authorCommits map[string]int, authorHou
 	fmt.Println(strings.Repeat("─", 78))
 
 	for i, stat := range stats {
-		overtimeCount := 0
-		for _, h := range stat.hours {
-			if h >= 18 || h <= 8 {
-				overtimeCount++
-			}
-		}
-		overtimeRatio := 0
-		if len(stat.hours) > 0 {
-			overtimeRatio = overtimeCount * 100 / len(stat.hours)
-		}
-
 		medal := "  "
 		if i == 0 {
 			medal = "🥇"
@@ -959,7 +1094,7 @@ func printTeamAnalysis(authors []string, authorCommits map[string]int, authorHou
 		}
 
 		fmt.Printf("%-4d %-35s %8d %9d%%  %-12s %s\n",
-			i+1, stat.name, stat.count, overtimeRatio, stat.label, medal)
+			i+1, stat.name, stat.count, stat.overtimeRatio, stat.label, medal)
 	}
 	fmt.Println(strings.Repeat("─", 78))
 	fmt.Println()
@@ -970,7 +1105,7 @@ func printTeamAnalysis(authors []string, authorCommits map[string]int, authorHou
 	for i := 0; i < 3 && i < len(stats); i++ {
 		fmt.Printf("  %d. %s - 卷王指数：%d (提交：%d, 加班：%d%%)\n",
 			i+1, stats[i].name, stats[i].score, stats[i].count,
-			len(stats[i].hours))
+			stats[i].overtimeRatio)
 	}
 	fmt.Println()
 }

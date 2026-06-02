@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"math"
 	"sort"
 	"time"
@@ -36,12 +37,12 @@ type RhythmAnalysis struct {
 
 // CommitRecord 提交记录（用于分析）
 type CommitRecord struct {
-	Time      time.Time
-	IsOvertime bool
+	Time        time.Time
+	IsOvertime  bool
 	IsLateNight bool
-	IsWeekend bool
-	Additions int
-	Deletions int
+	IsWeekend   bool
+	Additions   int
+	Deletions   int
 }
 
 // AnalyzeFatigue 分析疲劳度
@@ -90,7 +91,7 @@ func AnalyzeFatigue(commits []CommitRecord, cfg *config.Config) *FatigueResult {
 
 		// 计算周加班时长
 		year, week := c.Time.ISOWeek()
-		weekKey := string(rune(year)) + "-" + string(rune(week))
+		weekKey := fmt.Sprintf("%d-%02d", year, week)
 		weeklyHours[weekKey] += 1.0 // 每次加班提交计为 1 小时（简化）
 	}
 

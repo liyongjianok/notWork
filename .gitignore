@@ -4,7 +4,7 @@
 *.dll
 *.so
 *.dylib
-gitpulse
+/gitpulse
 
 # Test binary
 *.test
@@ -25,3 +25,4 @@ go.work
 # Temp files
 tmp/
 temp/
+.gocache/
